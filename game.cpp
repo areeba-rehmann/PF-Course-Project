@@ -3,6 +3,7 @@
 // Section: CS 07 A
 
 #include "util.h"
+#include <cstdlib>
 using namespace std;
 
 const int ROWS = 20;
@@ -11,7 +12,6 @@ const int CELL = 40;
 const int BOARD_X = 20;
 const int BOARD_Y = 20;
 
-// 0 = road (white), 1 = building (black)
 int board[ROWS][COLS] = {
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -34,14 +34,67 @@ int board[ROWS][COLS] = {
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
 
-int screen = 0; // 0 = menu, 4 = test board
+int screen = 0;
 string playerName = "";
 bool isYellowTaxi = true;
+int score = 0;
 int taxiRow = 0;
 int taxiCol = 0;
 
+// TODO add passengers and obstacles next
+const int NUM_OBS = 5;
+int obsRow[NUM_OBS];
+int obsCol[NUM_OBS];
+
 int colToX(int c) { return BOARD_X + c * CELL; }
 int rowToY(int r) { return BOARD_Y + (ROWS - 1 - r) * CELL; }
+
+bool isRoad(int r, int c)
+{
+    if (r < 0 || r >= ROWS || c < 0 || c >= COLS)
+        return false;
+    return board[r][c] == 0;
+}
+
+bool isObstacle(int r, int c, int count = NUM_OBS)
+{
+    for (int i = 0; i < count; i++)
+    {
+        if (obsRow[i] == r && obsCol[i] == c)
+            return true;
+    }
+    return false;
+}
+
+void pickFreeRoad(int &r, int &c, bool avoidObs)
+{
+    for (int attempt = 0; attempt < 500; attempt++)
+    {
+        r = rand() % ROWS;
+        c = rand() % COLS;
+        if (!isRoad(r, c))
+            continue;
+        if (r == 0 && c == 0)
+            continue;
+        if (avoidObs && isObstacle(r, c))
+            continue;
+        return;
+    }
+}
+
+void moveTaxi(int dr, int dc)
+{
+    int steps = isYellowTaxi ? 2 : 1;
+    for (int s = 0; s < steps; s++)
+    {
+        int nr = taxiRow + dr;
+        int nc = taxiCol + dc;
+        if (!isRoad(nr, nc))
+            break;
+        taxiRow = nr;
+        taxiCol = nc;
+    }
+}
 
 void GameDisplay()
 {
@@ -65,10 +118,30 @@ void GameDisplay()
                 DrawSquare(colToX(c), rowToY(r), CELL - 1, colors[color]);
             }
         }
-        DrawSquare(colToX(taxiCol) + 6, rowToY(taxiRow) + 6, 28, colors[YELLOW]);
+        for (int i = 0; i < NUM_OBS; i++)
+        {
+            DrawSquare(colToX(obsCol[i]) + 8, rowToY(obsRow[i]) + 8, 24, colors[BROWN]);
+        }
+        int tColor = isYellowTaxi ? YELLOW : RED;
+        DrawSquare(colToX(taxiCol) + 6, rowToY(taxiRow) + 6, 28, colors[tColor]);
     }
 
     glutSwapBuffers();
+}
+
+void NonPrintableKeys(int key, int x, int y)
+{
+    if (screen != 4)
+        return;
+    if (key == GLUT_KEY_UP)
+        moveTaxi(-1, 0);
+    if (key == GLUT_KEY_DOWN)
+        moveTaxi(1, 0);
+    if (key == GLUT_KEY_LEFT)
+        moveTaxi(0, -1);
+    if (key == GLUT_KEY_RIGHT)
+        moveTaxi(0, 1);
+    glutPostRedisplay();
 }
 
 void PrintableKeys(unsigned char key, int x, int y)
@@ -76,7 +149,11 @@ void PrintableKeys(unsigned char key, int x, int y)
     if (key == 27)
         exit(0);
     if (screen == 0 && key == '1')
-        screen = 4; // temp shortcut before color/name screens
+    {
+        for (int i = 0; i < NUM_OBS; i++)
+            pickFreeRoad(obsRow[i], obsCol[i], true);
+        screen = 4;
+    }
     glutPostRedisplay();
 }
 
@@ -99,6 +176,7 @@ int main(int argc, char *argv[])
     SetCanvasSize(1020, 840);
 
     glutDisplayFunc(GameDisplay);
+    glutSpecialFunc(NonPrintableKeys);
     glutKeyboardFunc(PrintableKeys);
     glutMainLoop();
     return 0;
