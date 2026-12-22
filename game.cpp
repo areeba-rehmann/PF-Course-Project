@@ -63,6 +63,14 @@ int passRow[NUM_PASS];
 int passCol[NUM_PASS];
 bool passAlive[NUM_PASS];
 
+// traffic cars live in dynamic arrays because the number grows during the game
+int numCars = 4;
+int *carRow = nullptr;
+int *carCol = nullptr;
+bool *carPassed = nullptr;
+int carTick = 0;
+int carSpeed = 6;
+
 string topNames[5];
 int topScores[5];
 int topCount = 0;
@@ -92,6 +100,18 @@ bool isObstacle(int r, int c, int count = NUM_OBS)
     return false;
 }
 
+bool isCar(int r, int c, int count)
+{
+    if (!carRow || !carCol)
+        return false;
+    for (int i = 0; i < count; i++)
+    {
+        if (carRow[i] == r && carCol[i] == c)
+            return true;
+    }
+    return false;
+}
+
 bool isPassenger(int r, int c, int count = NUM_PASS)
 {
     for (int i = 0; i < count; i++)
@@ -102,7 +122,7 @@ bool isPassenger(int r, int c, int count = NUM_PASS)
     return false;
 }
 
-void pickFreeRoad(int &r, int &c, bool avoidObs, bool avoidPass, int passCount, int exR = -1, int exC = -1)
+void pickFreeRoad(int &r, int &c, bool avoidObs, bool avoidCars, bool avoidPass, int carCount, int passCount, int exR = -1, int exC = -1)
 {
     for (int attempt = 0; attempt < 500; attempt++)
     {
@@ -112,12 +132,13 @@ void pickFreeRoad(int &r, int &c, bool avoidObs, bool avoidPass, int passCount, 
             continue;
         if (avoidObs && isObstacle(r, c))
             continue;
+        if (avoidCars && isCar(r, c, carCount))
+            continue;
         if (avoidPass && isPassenger(r, c, passCount))
             continue;
         return;
     }
 
-    // random tries failed, just take the first free road tile
     for (int rr = 0; rr < ROWS; rr++)
     {
         for (int cc = 0; cc < COLS; cc++)
@@ -132,7 +153,6 @@ void pickFreeRoad(int &r, int &c, bool avoidObs, bool avoidPass, int passCount, 
     }
 }
 
-// reads up to 5 "name score" pairs from highscores.txt
 void loadScores()
 {
     topCount = 0;
@@ -158,7 +178,6 @@ void saveScore()
         topScores[4] = score;
     }
 
-    // sort high to low
     for (int i = 0; i < topCount; i++)
     {
         for (int j = i + 1; j < topCount; j++)
@@ -177,6 +196,16 @@ void saveScore()
     fout.close();
 }
 
+void freeCars()
+{
+    delete[] carRow;
+    delete[] carCol;
+    delete[] carPassed;
+    carRow = nullptr;
+    carCol = nullptr;
+    carPassed = nullptr;
+}
+
 void startNewGame()
 {
     score = 0;
@@ -189,15 +218,75 @@ void startNewGame()
     pickupCol = -1;
     destRow = -1;
     destCol = -1;
+    carTick = 0;
+    carSpeed = 6;
 
     for (int i = 0; i < NUM_OBS; i++)
-        pickFreeRoad(obsRow[i], obsCol[i], true, false, 0);
+        pickFreeRoad(obsRow[i], obsCol[i], true, false, false, 0, 0);
+
+    // always restart with 4 cars, free the old ones first
+    freeCars();
+    numCars = 4;
+    carRow = new int[numCars];
+    carCol = new int[numCars];
+    carPassed = new bool[numCars];
+    for (int i = 0; i < numCars; i++)
+    {
+        pickFreeRoad(carRow[i], carCol[i], true, true, false, i, 0);
+        carPassed[i] = false;
+    }
 
     for (int i = 0; i < NUM_PASS; i++)
     {
         passAlive[i] = false;
-        pickFreeRoad(passRow[i], passCol[i], true, true, NUM_PASS);
+        pickFreeRoad(passRow[i], passCol[i], true, true, true, numCars, NUM_PASS);
         passAlive[i] = true;
+    }
+}
+
+// grows the car arrays by one (allocate bigger, copy, delete old)
+void addCar()
+{
+    int *newR = new int[numCars + 1];
+    int *newC = new int[numCars + 1];
+    bool *newP = new bool[numCars + 1];
+    for (int i = 0; i < numCars; i++)
+    {
+        newR[i] = carRow[i];
+        newC[i] = carCol[i];
+        newP[i] = carPassed[i];
+    }
+    pickFreeRoad(newR[numCars], newC[numCars], true, true, true, numCars, NUM_PASS);
+    newP[numCars] = false;
+
+    freeCars();
+    carRow = newR;
+    carCol = newC;
+    carPassed = newP;
+    numCars++;
+}
+
+// every car takes one random step onto a neighbouring road tile
+void moveCars()
+{
+    int dr[4] = {-1, 1, 0, 0};
+    int dc[4] = {0, 0, -1, 1};
+    for (int i = 0; i < numCars; i++)
+    {
+        int order[4] = {0, 1, 2, 3};
+        for (int k = 3; k > 0; k--)
+            swap(order[k], order[rand() % (k + 1)]);
+        for (int k = 0; k < 4; k++)
+        {
+            int nr = carRow[i] + dr[order[k]];
+            int nc = carCol[i] + dc[order[k]];
+            if (isRoad(nr, nc))
+            {
+                carRow[i] = nr;
+                carCol[i] = nc;
+                break;
+            }
+        }
     }
 }
 
@@ -221,6 +310,24 @@ void moveTaxi(int dr, int dc)
         for (int i = 0; i < NUM_OBS; i++)
             if (taxiRow == obsRow[i] && taxiCol == obsCol[i])
                 score -= isYellowTaxi ? 4 : 2;
+
+        // crash = penalty, close pass = +1 (only once per car until we get away again)
+        for (int i = 0; i < numCars; i++)
+        {
+            int dist = abs(taxiRow - carRow[i]) + abs(taxiCol - carCol[i]);
+            if (dist == 0)
+            {
+                score -= isYellowTaxi ? 2 : 3;
+                carPassed[i] = true;
+            }
+            else if (!carPassed[i] && dist <= 1)
+            {
+                score += 1;
+                carPassed[i] = true;
+            }
+            else if (dist > 3)
+                carPassed[i] = false;
+        }
 
         for (int i = 0; i < NUM_PASS; i++)
             if (passAlive[i] && taxiRow == passRow[i] && taxiCol == passCol[i])
@@ -306,14 +413,24 @@ void GameDisplay()
             }
         }
 
+        // traffic cars: blue body with two wheels
+        for (int i = 0; i < numCars; i++)
+        {
+            int x = colToX(carCol[i]) + 6;
+            int y = rowToY(carRow[i]) + 10;
+            DrawRoundRect(x, y, 28, 16, colors[BLUE], 3);
+            DrawCircle(x + 7, y, 4, colors[BLACK]);
+            DrawCircle(x + 21, y, 4, colors[BLACK]);
+        }
+
         int tColor = isYellowTaxi ? YELLOW : RED;
         DrawSquare(colToX(taxiCol) + 6, rowToY(taxiRow) + 6, 28, colors[tColor]);
 
-        // 10 ticks = 1 second, game lasts 180 seconds
         int secLeft = max(0, 180 - ticks / 10);
         DrawString(840, 760, "Score: " + to_string(score), colors[GREEN]);
         DrawString(840, 720, "Time: " + to_string(secLeft) + "s", colors[CYAN]);
         DrawString(840, 680, "Drops: " + to_string(drops), colors[WHITE]);
+        DrawString(840, 640, "Cars: " + to_string(numCars), colors[WHITE]);
         DrawString(840, 580, "SPACE: Pick/Drop", colors[YELLOW]);
     }
     else if (screen == 5)
@@ -402,7 +519,7 @@ void PrintableKeys(unsigned char key, int x, int y)
                     pickupCol = passCol[i];
                     passAlive[i] = false;
                     hasPassenger = true;
-                    pickFreeRoad(destRow, destCol, true, false, 0, pickupRow, pickupCol);
+                    pickFreeRoad(destRow, destCol, true, false, false, numCars, NUM_PASS, pickupRow, pickupCol);
                     break;
                 }
             }
@@ -413,11 +530,19 @@ void PrintableKeys(unsigned char key, int x, int y)
             score += 10;
             drops++;
 
+            // every 2 drops: one more car and the cars move faster
+            if (drops % 2 == 0)
+            {
+                addCar();
+                if (carSpeed > 2)
+                    carSpeed--;
+            }
+
             for (int i = 0; i < NUM_PASS; i++)
             {
                 if (!passAlive[i])
                 {
-                    pickFreeRoad(passRow[i], passCol[i], true, true, NUM_PASS);
+                    pickFreeRoad(passRow[i], passCol[i], true, true, true, numCars, NUM_PASS);
                     passAlive[i] = true;
                     break;
                 }
@@ -429,12 +554,19 @@ void PrintableKeys(unsigned char key, int x, int y)
     glutPostRedisplay();
 }
 
-// runs every 100 ms, drives the game clock
 void Timer(int unused)
 {
     if (screen == 4)
     {
         ticks++;
+
+        // cars step once every carSpeed ticks (lower carSpeed = faster traffic)
+        if (++carTick >= carSpeed)
+        {
+            carTick = 0;
+            moveCars();
+        }
+
         if (ticks >= 1800)
         {
             saveScore();
@@ -469,5 +601,6 @@ int main(int argc, char *argv[])
     glutKeyboardFunc(PrintableKeys);
     glutTimerFunc(100, Timer, 0);
     glutMainLoop();
+    freeCars();
     return 0;
 }
