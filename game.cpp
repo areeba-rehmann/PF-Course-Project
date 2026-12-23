@@ -7,6 +7,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <string>
+#include <cmath>
 #include <algorithm>
 
 using namespace std;
@@ -46,6 +47,10 @@ bool isYellowTaxi = true;
 int score = 0;
 int drops = 0;
 int ticks = 0;
+
+// taxi position in pixels (bottom-left corner of its cell) + the cell it is currently in
+float taxiX = BOARD_X;
+float taxiY = BOARD_Y + (ROWS - 1) * CELL;
 int taxiRow = 0;
 int taxiCol = 0;
 bool hasPassenger = false;
@@ -63,11 +68,17 @@ int passRow[NUM_PASS];
 int passCol[NUM_PASS];
 bool passAlive[NUM_PASS];
 
-// traffic cars live in dynamic arrays because the number grows during the game
+// carRow/carCol = tile the car is heading to, carX/carY = where it is drawn right now
 int numCars = 4;
 int *carRow = nullptr;
 int *carCol = nullptr;
+float *carX = nullptr;
+float *carY = nullptr;
 bool *carPassed = nullptr;
+bool *carHit = nullptr; // true while the taxi is still touching that car (a crash counts once)
+bool obsHit[NUM_OBS];   // same idea for each obstacle
+bool passHit[NUM_PASS]; // same idea for each passenger
+bool touchingTree = false; // true while the taxi is still pressed against a tree
 int carTick = 0;
 int carSpeed = 6;
 
@@ -77,6 +88,10 @@ int topCount = 0;
 
 int colToX(int c) { return BOARD_X + c * CELL; }
 int rowToY(int r) { return BOARD_Y + (ROWS - 1 - r) * CELL; }
+
+// pixel -> tile, uses the centre of the sprite and clamps inside the board
+int xToCol(float x) { return max(0, min(COLS - 1, (int)floor((x + CELL * 0.5f - BOARD_X) / CELL))); }
+int yToRow(float y) { return max(0, min(ROWS - 1, ROWS - 1 - (int)floor((y + CELL * 0.5f - BOARD_Y) / CELL))); }
 
 bool isRoad(int r, int c)
 {
@@ -200,19 +215,32 @@ void freeCars()
 {
     delete[] carRow;
     delete[] carCol;
+    delete[] carX;
+    delete[] carY;
     delete[] carPassed;
+    delete[] carHit;
     carRow = nullptr;
     carCol = nullptr;
+    carX = nullptr;
+    carY = nullptr;
     carPassed = nullptr;
+    carHit = nullptr;
 }
 
 void startNewGame()
 {
     score = 0;
     drops = 0;
+    touchingTree = false;
+    for (int i = 0; i < NUM_OBS; i++)
+        obsHit[i] = false;
+    for (int i = 0; i < NUM_PASS; i++)
+        passHit[i] = false;
     ticks = 0;
     taxiRow = 0;
     taxiCol = 0;
+    taxiX = (float)colToX(taxiCol);
+    taxiY = (float)rowToY(taxiRow);
     hasPassenger = false;
     pickupRow = -1;
     pickupCol = -1;
@@ -224,16 +252,21 @@ void startNewGame()
     for (int i = 0; i < NUM_OBS; i++)
         pickFreeRoad(obsRow[i], obsCol[i], true, false, false, 0, 0);
 
-    // always restart with 4 cars, free the old ones first
     freeCars();
     numCars = 4;
     carRow = new int[numCars];
     carCol = new int[numCars];
+    carX = new float[numCars];
+    carY = new float[numCars];
     carPassed = new bool[numCars];
+    carHit = new bool[numCars];
     for (int i = 0; i < numCars; i++)
     {
         pickFreeRoad(carRow[i], carCol[i], true, true, false, i, 0);
+        carX[i] = (float)colToX(carCol[i]);
+        carY[i] = (float)rowToY(carRow[i]);
         carPassed[i] = false;
+        carHit[i] = false;
     }
 
     for (int i = 0; i < NUM_PASS; i++)
@@ -244,30 +277,144 @@ void startNewGame()
     }
 }
 
-// grows the car arrays by one (allocate bigger, copy, delete old)
 void addCar()
 {
     int *newR = new int[numCars + 1];
     int *newC = new int[numCars + 1];
+    float *newX = new float[numCars + 1];
+    float *newY = new float[numCars + 1];
     bool *newP = new bool[numCars + 1];
+    bool *newH = new bool[numCars + 1];
     for (int i = 0; i < numCars; i++)
     {
         newR[i] = carRow[i];
         newC[i] = carCol[i];
+        newX[i] = carX[i];
+        newY[i] = carY[i];
         newP[i] = carPassed[i];
+        newH[i] = carHit[i];
     }
     pickFreeRoad(newR[numCars], newC[numCars], true, true, true, numCars, NUM_PASS);
+    newX[numCars] = (float)colToX(newC[numCars]);
+    newY[numCars] = (float)rowToY(newR[numCars]);
     newP[numCars] = false;
+    newH[numCars] = false;
 
     freeCars();
     carRow = newR;
     carCol = newC;
+    carX = newX;
+    carY = newY;
     carPassed = newP;
+    carHit = newH;
     numCars++;
 }
 
-// every car takes one random step onto a neighbouring road tile
-void moveCars()
+// moves the taxi by (dx, dy) pixels, but only if the whole taxi stays on road tiles
+void moveTaxiPixels(float dx, float dy)
+{
+    float nx = taxiX + dx;
+    float ny = taxiY + dy;
+
+    // shrink the hitbox a little so the taxi doesn't catch on corners
+    float margin = 6.0f;
+    float left = nx + margin;
+    float right = nx + CELL - margin;
+    float bottom = ny + margin;
+    float top = ny + CELL - margin;
+
+    int cMin = max(0, min(COLS - 1, (int)floor((left - BOARD_X) / CELL)));
+    int cMax = max(0, min(COLS - 1, (int)floor((right - BOARD_X) / CELL)));
+    int rTop = max(0, min(ROWS - 1, ROWS - 1 - (int)floor((top - BOARD_Y) / CELL)));
+    int rBot = max(0, min(ROWS - 1, ROWS - 1 - (int)floor((bottom - BOARD_Y) / CELL)));
+
+    // the taxi must also stay inside the board (the tile lookups above are clamped,
+    // so without this check it could drive off the edge)
+    bool blocked = left < BOARD_X || right > BOARD_X + COLS * CELL ||
+                   bottom < BOARD_Y || top > BOARD_Y + ROWS * CELL;
+    for (int r = rTop; r <= rBot && !blocked; r++)
+        for (int c = cMin; c <= cMax && !blocked; c++)
+            if (!isRoad(r, c))
+                blocked = true;
+
+    if (blocked)
+    {
+        // bumping into a tree costs points, but only once until the taxi drives away from it
+        bool hitsTree = false;
+        for (int r = rTop; r <= rBot; r++)
+            for (int c = cMin; c <= cMax; c++)
+                if (isTree(r, c))
+                    hitsTree = true;
+
+        if (hitsTree && !touchingTree)
+        {
+            score -= isYellowTaxi ? 4 : 2;
+            touchingTree = true;
+        }
+        return;
+    }
+
+    touchingTree = false;
+
+    taxiX = nx;
+    taxiY = ny;
+    taxiRow = yToRow(taxiY);
+    taxiCol = xToCol(taxiX);
+
+    // Obstacles: the penalty is applied once per crash, not on every step while overlapping
+    for (int i = 0; i < NUM_OBS; i++)
+    {
+        bool touching = (taxiRow == obsRow[i] && taxiCol == obsCol[i]);
+
+        if (touching && !obsHit[i])
+        {
+            score -= isYellowTaxi ? 4 : 2;
+        }
+        obsHit[i] = touching;
+    }
+
+    // Cars: crash penalty once per crash, +1 once per overtake
+    for (int i = 0; i < numCars; i++)
+    {
+        int distance = abs(taxiRow - carRow[i]) + abs(taxiCol - carCol[i]);
+        bool touching = (distance == 0);
+
+        if (touching && !carHit[i])
+        {
+            score -= isYellowTaxi ? 2 : 3;
+        }
+        carHit[i] = touching;
+
+        if (touching)
+        {
+            carPassed[i] = true;
+        }
+        else if (!carPassed[i] && distance <= 1)
+        {
+            score += 1;
+            carPassed[i] = true;
+        }
+        else if (distance > 3)
+        {
+            carPassed[i] = false;
+        }
+    }
+
+    // Passengers (hitting one is a penalty, counted once per hit)
+    for (int i = 0; i < NUM_PASS; i++)
+    {
+        bool touching = passAlive[i] && taxiRow == passRow[i] && taxiCol == passCol[i];
+
+        if (touching && !passHit[i])
+        {
+            score -= 5;
+        }
+        passHit[i] = touching;
+    }
+}
+
+// picks a new neighbouring road tile for every car (they glide there in updateCarPixels)
+void pickNextCarTargets()
 {
     int dr[4] = {-1, 1, 0, 0};
     int dc[4] = {0, 0, -1, 1};
@@ -290,48 +437,29 @@ void moveCars()
     }
 }
 
-void moveTaxi(int dr, int dc)
+// slides each car a few pixels towards its target tile every tick
+void updateCarPixels()
 {
-    int steps = isYellowTaxi ? 2 : 1;
-    for (int s = 0; s < steps; s++)
+    if (!carX || !carY || !carRow || !carCol)
+        return;
+    float speed = isYellowTaxi ? 5.0f : 4.0f;
+    for (int i = 0; i < numCars; i++)
     {
-        int nr = taxiRow + dr;
-        int nc = taxiCol + dc;
-        if (!isRoad(nr, nc))
+        float tx = (float)colToX(carCol[i]);
+        float ty = (float)rowToY(carRow[i]);
+        float dx = tx - carX[i];
+        float dy = ty - carY[i];
+        float dist = sqrt(dx * dx + dy * dy);
+        if (dist <= speed)
         {
-            // bumping into a tree costs points, same as hitting any other obstacle
-            if (isTree(nr, nc))
-                score -= isYellowTaxi ? 4 : 2;
-            break;
+            carX[i] = tx;
+            carY[i] = ty;
         }
-        taxiRow = nr;
-        taxiCol = nc;
-
-        for (int i = 0; i < NUM_OBS; i++)
-            if (taxiRow == obsRow[i] && taxiCol == obsCol[i])
-                score -= isYellowTaxi ? 4 : 2;
-
-        // crash = penalty, close pass = +1 (only once per car until we get away again)
-        for (int i = 0; i < numCars; i++)
+        else
         {
-            int dist = abs(taxiRow - carRow[i]) + abs(taxiCol - carCol[i]);
-            if (dist == 0)
-            {
-                score -= isYellowTaxi ? 2 : 3;
-                carPassed[i] = true;
-            }
-            else if (!carPassed[i] && dist <= 1)
-            {
-                score += 1;
-                carPassed[i] = true;
-            }
-            else if (dist > 3)
-                carPassed[i] = false;
+            carX[i] += (dx / dist) * speed;
+            carY[i] += (dy / dist) * speed;
         }
-
-        for (int i = 0; i < NUM_PASS; i++)
-            if (passAlive[i] && taxiRow == passRow[i] && taxiCol == passCol[i])
-                score -= 5;
     }
 }
 
@@ -413,18 +541,17 @@ void GameDisplay()
             }
         }
 
-        // traffic cars: blue body with two wheels
+        // cars and taxi are now drawn at their pixel positions
         for (int i = 0; i < numCars; i++)
         {
-            int x = colToX(carCol[i]) + 6;
-            int y = rowToY(carRow[i]) + 10;
+            int x = (int)carX[i] + 6;
+            int y = (int)carY[i] + 10;
             DrawRoundRect(x, y, 28, 16, colors[BLUE], 3);
             DrawCircle(x + 7, y, 4, colors[BLACK]);
             DrawCircle(x + 21, y, 4, colors[BLACK]);
         }
 
-        int tColor = isYellowTaxi ? YELLOW : RED;
-        DrawSquare(colToX(taxiCol) + 6, rowToY(taxiRow) + 6, 28, colors[tColor]);
+        DrawSquare((int)taxiX + 6, (int)taxiY + 6, 28, colors[isYellowTaxi ? YELLOW : RED]);
 
         int secLeft = max(0, 180 - ticks / 10);
         DrawString(840, 760, "Score: " + to_string(score), colors[GREEN]);
@@ -448,14 +575,16 @@ void NonPrintableKeys(int key, int x, int y)
     if (screen != 4)
         return;
 
+    // pixels per key press (yellow is the faster taxi)
+    float step = isYellowTaxi ? 12.0f : 8.0f;
     if (key == GLUT_KEY_UP)
-        moveTaxi(-1, 0);
+        moveTaxiPixels(0.0f, step);
     if (key == GLUT_KEY_DOWN)
-        moveTaxi(1, 0);
+        moveTaxiPixels(0.0f, -step);
     if (key == GLUT_KEY_LEFT)
-        moveTaxi(0, -1);
+        moveTaxiPixels(-step, 0.0f);
     if (key == GLUT_KEY_RIGHT)
-        moveTaxi(0, 1);
+        moveTaxiPixels(step, 0.0f);
     glutPostRedisplay();
 }
 
@@ -508,12 +637,18 @@ void PrintableKeys(unsigned char key, int x, int y)
     }
     else if (screen == 4 && key == ' ')
     {
+        float taxiCenterX = taxiX + CELL * 0.5f;
+        float taxiCenterY = taxiY + CELL * 0.5f;
+
         if (!hasPassenger)
         {
+            // pick up a passenger if the taxi centre is close enough to them
             for (int i = 0; i < NUM_PASS; i++)
             {
-                int dist = abs(taxiRow - passRow[i]) + abs(taxiCol - passCol[i]);
-                if (passAlive[i] && dist <= 1)
+                float px = colToX(passCol[i]) + CELL * 0.5f;
+                float py = rowToY(passRow[i]) + CELL * 0.5f;
+                float dist = hypot(taxiCenterX - px, taxiCenterY - py);
+                if (passAlive[i] && dist <= CELL * 1.4f)
                 {
                     pickupRow = passRow[i];
                     pickupCol = passCol[i];
@@ -524,27 +659,30 @@ void PrintableKeys(unsigned char key, int x, int y)
                 }
             }
         }
-        else if (taxiRow == destRow && taxiCol == destCol)
+        else
         {
-            hasPassenger = false;
-            score += 10;
-            drops++;
-
-            // every 2 drops: one more car and the cars move faster
-            if (drops % 2 == 0)
+            float dx = colToX(destCol) + CELL * 0.5f;
+            float dy = rowToY(destRow) + CELL * 0.5f;
+            float dist = hypot(taxiCenterX - dx, taxiCenterY - dy);
+            if (dist <= CELL * 0.85f)
             {
-                addCar();
-                if (carSpeed > 2)
-                    carSpeed--;
-            }
-
-            for (int i = 0; i < NUM_PASS; i++)
-            {
-                if (!passAlive[i])
+                hasPassenger = false;
+                score += 10;
+                drops++;
+                if (drops % 2 == 0)
                 {
-                    pickFreeRoad(passRow[i], passCol[i], true, true, true, numCars, NUM_PASS);
-                    passAlive[i] = true;
-                    break;
+                    addCar();
+                    if (carSpeed > 2)
+                        carSpeed--;
+                }
+                for (int i = 0; i < NUM_PASS; i++)
+                {
+                    if (!passAlive[i])
+                    {
+                        pickFreeRoad(passRow[i], passCol[i], true, true, true, numCars, NUM_PASS);
+                        passAlive[i] = true;
+                        break;
+                    }
                 }
             }
         }
@@ -560,12 +698,13 @@ void Timer(int unused)
     {
         ticks++;
 
-        // cars step once every carSpeed ticks (lower carSpeed = faster traffic)
+        // new targets every carSpeed ticks, but the cars slide every tick
         if (++carTick >= carSpeed)
         {
             carTick = 0;
-            moveCars();
+            pickNextCarTargets();
         }
+        updateCarPixels();
 
         if (ticks >= 1800)
         {
