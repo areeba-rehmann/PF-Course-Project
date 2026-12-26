@@ -245,7 +245,7 @@ void pickFreeRoad(int &r, int &c, bool avoidObs, bool avoidCars, bool avoidPass,
     {
         for (int cc = 0; cc < COLS; cc++)
         {
-            if (isRoad(rr, cc) && !(rr == exR && cc == exC))
+            if (isRoad(rr, cc) && !(rr == 0 && cc == 0) && !(rr == exR && cc == exC))
             {
                 r = rr;
                 c = cc;
@@ -364,7 +364,11 @@ void startNewGame()
 
     for (int i = 0; i < NUM_OBS; i++)
     {
-        pickFreeRoad(obsRow[i], obsCol[i], true, false, false, 0, 0);
+        // pick into temporaries, otherwise the obstacle would clash with itself
+        int r, c;
+        pickFreeRoad(r, c, true, false, false, 0, 0);
+        obsRow[i] = r;
+        obsCol[i] = c;
     }
 
     freeCars();
@@ -416,7 +420,7 @@ void addCar()
         newH[i] = carHit[i];
     }
 
-    pickFreeRoad(newR[numCars], newC[numCars], true, true, true, numCars, NUM_PASS);
+    pickFreeRoad(newR[numCars], newC[numCars], true, true, true, numCars, NUM_PASS, taxiRow, taxiCol);
     newX[numCars] = (float)colToX(newC[numCars]);
     newY[numCars] = (float)rowToY(newR[numCars]);
     newP[numCars] = false;
@@ -435,6 +439,14 @@ void addCar()
 // ---------------------------------------------------------------------------
 // Movement
 // ---------------------------------------------------------------------------
+
+// Checks whether traffic car i visibly overlaps the taxi.
+// Parameters: i - index of the car
+// Returns:    true if the two are touching
+bool touchesTaxi(int i)
+{
+    return fabs(carX[i] - taxiX) < CELL - 12 && fabs(carY[i] - taxiY) < CELL - 12;
+}
 
 // Moves the taxi by (dx, dy) pixels, but only if the whole taxi stays on road tiles and inside the board.
 // The taxi's hitbox is shrunk by a small margin so it doesn't snag on building corners.
@@ -517,7 +529,7 @@ void moveTaxiPixels(float dx, float dy)
     for (int i = 0; i < numCars; i++)
     {
         int distance = abs(taxiRow - carRow[i]) + abs(taxiCol - carCol[i]);
-        bool touching = (distance == 0);
+        bool touching = touchesTaxi(i);
 
         if (touching && !carHit[i])
         {
@@ -563,6 +575,12 @@ void pickNextCarTargets()
 
     for (int i = 0; i < numCars; i++)
     {
+        // finish the current move first, and stay put while touching the taxi
+        if (touchesTaxi(i) || carX[i] != colToX(carCol[i]) || carY[i] != rowToY(carRow[i]))
+        {
+            continue;
+        }
+
         int order[4] = {0, 1, 2, 3};
 
         // Shuffle the direction order
@@ -577,7 +595,20 @@ void pickNextCarTargets()
             int nr = carRow[i] + dr[order[k]];
             int nc = carCol[i] + dc[order[k]];
 
-            if (isRoad(nr, nc))
+            // another car is heading to that tile or has not left it yet
+            bool taken = false;
+            for (int j = 0; j < numCars; j++)
+            {
+                bool target = carRow[j] == nr && carCol[j] == nc;
+                bool stillThere = fabs(carX[j] - colToX(nc)) < CELL &&
+                                  fabs(carY[j] - rowToY(nr)) < CELL;
+                if (j != i && (target || stillThere))
+                {
+                    taken = true;
+                }
+            }
+
+            if (isRoad(nr, nc) && !taken)
             {
                 carRow[i] = nr;
                 carCol[i] = nc;
@@ -601,6 +632,11 @@ void updateCarPixels()
 
     for (int i = 0; i < numCars; i++)
     {
+        if (touchesTaxi(i))
+        {
+            continue; // the car stops while it is against the taxi
+        }
+
         float tx = (float)colToX(carCol[i]);
         float ty = (float)rowToY(carRow[i]);
         float dx = tx - carX[i];
